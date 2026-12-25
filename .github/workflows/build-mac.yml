@@ -1,0 +1,262 @@
+# Builds the UNSIGNED macOS app (dmg + zip) for AnroMark. Started by hand only.
+#
+# Why here: AnroMark-win is private, so its runner minutes are billed. Standard
+# runners are free in this public repository. The source stays in AnroMark-win
+# and is checked out only on the runner.
+#
+# This repository is PUBLIC, so everybody can read the run log and signed-in
+# GitHub users can download the artifacts. Therefore:
+#   - compiler output goes to a file, never to the run log
+#   - when a build fails, that file is uploaded ENCRYPTED for the certificate in "Encrypt the build log".
+#     Only the private key on our own PC opens it (AnroMark-win/.build-cache/ci-log-key.pem, not in git).
+#     Never use the build key for this: it ships inside every installer.
+#       openssl smime -decrypt -binary -inform DER -in build.log.enc -inkey .build-cache/ci-log-key.pem -out build.log
+#   - artifacts are deleted after 1 day
+#   - no Apple certificate here: signing and notarization happen on our own Mac
+# Never add a push or pull_request trigger to this file.
+#
+# Secrets: WIN_REPO_TOKEN (read AnroMark-win), BUILD_KEY_JSON (scripts/.build-key.json),
+#          CONFIG_ENC_B64 (base64 of backend/config.enc, same keygen run as the key)
+
+name: build-mac
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Tag or branch of AnroMark-win to build, e.g. v1.1.8'
+        required: true
+        type: string
+      arch:
+        description: 'CPU architecture'
+        type: choice
+        options: ['both', 'arm64', 'x64']
+        default: 'both'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-mac
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: macOS ${{ matrix.arch }} (unsigned)
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.arch == 'both' && '["arm64","x64"]' || format('["{0}"]', inputs.arch)) }}
+    # The Python core cannot be cross-compiled: the runner CPU must match arch.
+    runs-on: ${{ matrix.arch == 'arm64' && 'macos-15' || 'macos-15-intel' }}
+    timeout-minutes: 120
+    env:
+      BUILD_ARCH: ${{ matrix.arch }}
+      WANT: ${{ matrix.arch == 'arm64' && 'arm64' || 'x86_64' }}
+
+    steps:
+      - name: Checkout AnroMark-win
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: Anro-Lab/AnroMark-win
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.WIN_REPO_TOKEN }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Check CPU and version, prepare the quiet runner
+        id: ver
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = "$WANT" ] || { echo "::error::runner CPU is $(uname -m), expected $WANT"; exit 1; }
+          VER=$(node -p "require('./electron/package.json').version")
+          case "$VER" in ''|*[!0-9A-Za-z.+-]*) echo "::error::bad version in electron/package.json"; exit 1 ;; esac
+          case "$REF" in
+            v[0-9]*) [ "$REF" = "v$VER" ] || { echo "::error::the tag does not match version $VER"; exit 1; } ;;
+          esac
+          case "$VER" in *-*) MANIFEST=beta-mac.yml ;; *) MANIFEST=latest-mac.yml ;; esac
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "manifest=$MANIFEST" >> "$GITHUB_OUTPUT"
+          echo "version $VER, commit $(git rev-parse HEAD), macOS $(sw_vers -productVersion), $WANT"
+
+          # q <title> <command...>: output goes to the log file, only the result is shown.
+          cat > "$RUNNER_TEMP/q.sh" <<'EOF'
+          BUILD_LOG="$RUNNER_TEMP/build.log"
+          q() {
+            local title="$1" start=$SECONDS rc=0; shift
+            echo "=== $title" >> "$BUILD_LOG"
+            "$@" >> "$BUILD_LOG" 2>&1 || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::$title failed (exit $rc). Details are in the encrypted log artifact."
+              return "$rc"
+            fi
+            echo "ok: $title ($((SECONDS-start)) s)"
+          }
+          EOF
+
+      - name: Restore build key and config
+        env:
+          BUILD_KEY_JSON: ${{ secrets.BUILD_KEY_JSON }}
+          CONFIG_ENC_B64: ${{ secrets.CONFIG_ENC_B64 }}
+        run: |
+          set -euo pipefail
+          [ -n "$BUILD_KEY_JSON" ] && [ -n "$CONFIG_ENC_B64" ] || { echo "::error::BUILD_KEY_JSON or CONFIG_ENC_B64 is missing"; exit 1; }
+          printf '%s' "$BUILD_KEY_JSON" > scripts/.build-key.json
+          printf '%s' "$CONFIG_ENC_B64" | base64 --decode > backend/config.enc
+          # A key and config from different keygen runs only fail on the customer's machine: check now.
+          # Prints setting names only, and refuses anything except the public VPS address.
+          node -e '
+            const fs = require("fs"), crypto = require("crypto");
+            const die = (m) => { console.log("::error::" + m); process.exit(1); };
+            let k; try { k = JSON.parse(fs.readFileSync("scripts/.build-key.json", "utf8")); } catch { die("BUILD_KEY_JSON is not JSON"); }
+            for (const n of ["k1", "k2"]) if (!/^[0-9a-f]{32}$/i.test(k[n] || "")) die("BUILD_KEY_JSON." + n + " is not 32 hex characters");
+            console.log("::add-mask::" + k.k1); console.log("::add-mask::" + k.k2);
+            const b = fs.readFileSync("backend/config.enc");
+            let names;
+            try {
+              const d = crypto.createDecipheriv("aes-256-cbc", Buffer.from(k.k1 + k.k2, "hex"), b.subarray(0, 16));
+              names = Buffer.concat([d.update(b.subarray(16)), d.final()]).toString("utf8")
+                .split(/\r?\n/).filter((l) => l.trim() && !l.startsWith("#")).map((l) => l.split("=")[0].trim());
+            } catch { die("BUILD_KEY_JSON does not decrypt CONFIG_ENC_B64"); }
+            if (names.join() !== "VPS_BACKEND_URL") die("config.enc must hold VPS_BACKEND_URL only");
+            console.log("config.enc is readable and holds: " + names.join());
+          '
+
+      - name: Build Python core (Nuitka)
+        run: |
+          set -euo pipefail; . "$RUNNER_TEMP/q.sh"
+          q "python core" bash scripts/build/build-core-mac.sh --python "${pythonLocation}/bin/python3"
+          CORE=llm-management-msi/dist/anro-llm-core/anro-llm-core
+          [ -x "$CORE" ] || { echo "::error::core binary missing"; exit 1; }
+          lipo -archs "$CORE" | tr ' ' '\n' | grep -qx "$WANT" || { echo "::error::core has no $WANT slice"; exit 1; }
+
+      # An obfuscation failure stops the build: these artifacts are public.
+      - name: Build backend
+        working-directory: backend
+        run: |
+          set -euo pipefail; . "$RUNNER_TEMP/q.sh"
+          q "backend install" npm ci --no-audit --no-fund
+          q "backend build" npm run build
+          q "backend obfuscate" npm run obfuscate
+
+      - name: Build frontend
+        working-directory: frontend
+        env:
+          ELECTRON_BUILD: 'true'
+        run: |
+          set -euo pipefail; . "$RUNNER_TEMP/q.sh"
+          q "frontend install" npm ci --legacy-peer-deps --no-audit --no-fund
+          q "frontend build" npm run build
+
+      - name: Build electron main process
+        working-directory: electron
+        run: |
+          set -euo pipefail; . "$RUNNER_TEMP/q.sh"
+          q "electron install" npm ci --no-audit --no-fund
+          q "electron build" npm run build:mac
+          q "electron obfuscate" npm run obfuscate
+
+      # Targets are named ("dmg zip"): with only --arm64/--x64 electron-builder would
+      # also build the "universal" targets of package.json.
+      - name: Package dmg and zip (unsigned)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          set -euo pipefail; . "$RUNNER_TEMP/q.sh"
+          cd backend
+          q "backend prune" npm prune --omit=dev
+          cd ../electron
+          q "electron-builder" npx electron-builder --mac dmg zip "--$BUILD_ARCH" --publish never \
+            --config.directories.output=../release-mac --config.mac.identity=null --config.mac.notarize=false
+
+      - name: Check the packages
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+          MANIFEST: ${{ steps.ver.outputs.manifest }}
+        run: |
+          set -euo pipefail
+          cd release-mac
+          DMG="AnroMark-Setup-$VER-$BUILD_ARCH.dmg"; ZIP="AnroMark-$VER-mac-$BUILD_ARCH.zip"
+          [ -f latest-mac.yml ] && [ "$MANIFEST" != latest-mac.yml ] && mv latest-mac.yml "$MANIFEST"
+          for f in "$DMG" "$DMG.blockmap" "$ZIP" "$ZIP.blockmap" "$MANIFEST"; do
+            [ -s "$f" ] || { echo "::error::$f was not produced"; exit 1; }
+          done
+          for f in "$DMG" "$ZIP"; do
+            grep -qF "$(openssl dgst -sha512 -binary "$f" | base64 | tr -d '\n')" "$MANIFEST" || { echo "::error::$MANIFEST has no matching sha512 for $f"; exit 1; }
+          done
+          M="$RUNNER_TEMP/dmg"; hdiutil attach "$DMG" -nobrowse -readonly -quiet -mountpoint "$M"
+          A="$M/AnroMark.app/Contents"; bad=0
+          for b in "$A/MacOS/AnroMark" "$A/Resources/llm-core/anro-llm-core"; do
+            lipo -archs "$b" | tr ' ' '\n' | grep -qx "$WANT" || { echo "::error::$(basename "$b") missing or has no $WANT slice"; bad=1; }
+          done
+          [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$A/Info.plist")" = "$VER" ] || { echo "::error::app version is not $VER"; bad=1; }
+          N=$(find "$A" \( -name '.env' -o -name '.env.*' -o -name '.build-key.json' \) | wc -l | tr -d ' ')
+          [ "$N" = 0 ] || { echo "::error::$N env or key file(s) inside the app"; bad=1; }
+          hdiutil detach "$M" -quiet
+          [ "$bad" = 0 ] || exit 1
+          mkdir out && mv "$DMG" "$DMG.blockmap" "$ZIP" "$ZIP.blockmap" "$MANIFEST" out/
+          ls -l out | awk 'NR>1{print $5, $9}'
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: anromark-mac-${{ matrix.arch }}-${{ steps.ver.outputs.version }}
+          path: release-mac/out/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Encrypt the build log
+        id: enc
+        if: failure()
+        run: |
+          set -euo pipefail
+          L="$RUNNER_TEMP/build.log"; [ -s "$L" ] || { echo "no build log"; exit 0; }
+          cat > "$RUNNER_TEMP/log-cert.pem" <<'EOF'
+          -----BEGIN CERTIFICATE-----
+          MIIEFTCCAn2gAwIBAgIUY7H9uUBq4yiv5aCSj55VU0GYDxswDQYJKoZIhvcNAQEL
+          BQAwGjEYMBYGA1UEAwwPYW5yb21hcmstY2ktbG9nMB4XDTI2MTIyNTIyMTUzM1oX
+          DTM2MTIyMjIyMTUzM1owGjEYMBYGA1UEAwwPYW5yb21hcmstY2ktbG9nMIIBojAN
+          BgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAvCGS8Jo+ztTQ9XaZWz2KbhbtdyH+
+          Ei90VWALcgQDIGxYDsRV42LatruxveieGjuEQ/Ny5af4OY61mXEA2OZqGAHwqQdk
+          17X3uNdRxMB1Hm74RU8igdUgJQX6uaZmzkI9DGeG8I9VNcuHukKjhAZX+Dp+6CW9
+          He2jt4DPNX3TJOxCOwATUmA11AoHkfYPZsT50gvH9ZMyEW+DfsyEr/Kxk/Vou3oH
+          a0OcfraqMC77IQeTlqt3hrCnjQrMovSPUZFVptwt3SdWphhocer+fjM2krn1ERNC
+          BBL/s3eDYMi4XPE33E5qaREq3w8ooi8/+BcQmHThP3UwjHLKw7FaudDS59jvdfzw
+          0Ayv8GaOJiIgugWGwc3CpGDXtu2WkIYb0TK5KEVFlqRpwvYMpNPPp3Dj0NtzCt9C
+          NC5+v75iALZZyEjBM6EsmKb2c0YwxJ7oZ5szUEhw7bTkzognsRW+V9bpvKplow0C
+          LQv/wztXlbe33xmTc36WhpHkWCMWMFAT7UihAgMBAAGjUzBRMB0GA1UdDgQWBBTz
+          iLJt1IC1AEuUGIqtr9h6J8/yfjAfBgNVHSMEGDAWgBTziLJt1IC1AEuUGIqtr9h6
+          J8/yfjAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBgQBn6k5nxtN/
+          qHka7fwaD7OjNY1FCzUt+07N4CwWJLI2RZYbf2uLHkOWtCJh6eEMnow1eKAYVKeZ
+          hZrDPfQdL7BWHR5MMYyXDmdYWZuxy2WoXj2+R3/pSQK8TyPMOyg5EUyFwM2xo3Q5
+          ymstlrZ1Bf5rDYu3IDHJmtkkVZ6HyOUsaP3fIw5ElKsmqbh/wx9ECT3yge3lfqaa
+          iu66UrbwIXcUe6lkV4W1Iz0elgGA17pph8cjJXl0h/sFxaFSe19/HUtZwLqsAmcc
+          i6herAqlxtWGzBnK6rvyrKRZ4XGJL54r09BfXIJiWA7oCxi2adUOJ55s7hqm0h+m
+          a9mO0IkXa1jNi+t8fcCKpwJstd1qxHBO6rTSDaTMfEdV+O+VquBHaj9Jm7Lx+kTl
+          ubgjEfn7iE13ftjFGZXWrlgqVzMGGhecM6WoEWCirwy/gdYNwS5W/20YHIWFArsd
+          54VD6a/7ezZVF4biOIPVqABn+odkrdY4rEMoZfURaSPXcrGuKz7fuaY=
+          -----END CERTIFICATE-----
+          EOF
+          openssl smime -encrypt -binary -aes256 -outform DER -in "$L" -out "$RUNNER_TEMP/build.log.enc" "$RUNNER_TEMP/log-cert.pem"
+          echo "ready=1" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the encrypted log
+        if: failure() && steps.enc.outputs.ready == '1'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-log-encrypted-${{ matrix.arch }}
+          path: ${{ runner.temp }}/build.log.enc
+          retention-days: 1
