@@ -59,13 +59,25 @@ jobs:
       WANT: ${{ matrix.arch == 'arm64' && 'arm64' || 'x86_64' }}
 
     steps:
+      # Not actions/checkout: its clean-up fails because `vps` is a submodule without .gitmodules,
+      # and it prints the subject line of the private commit. Here the token is never written to disk.
       - name: Checkout AnroMark-win
-        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
-        with:
-          repository: Anro-Lab/AnroMark-win
-          ref: ${{ inputs.ref }}
-          token: ${{ secrets.WIN_REPO_TOKEN }}
-          persist-credentials: false
+        env:
+          REF: ${{ inputs.ref }}
+          TOKEN: ${{ secrets.WIN_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          case "$REF" in ''|-*|*[!0-9A-Za-z._/-]*) echo "::error::bad ref"; exit 1 ;; esac
+          [ -n "$TOKEN" ] || { echo "::error::WIN_REPO_TOKEN is missing"; exit 1; }
+          AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$AUTH"
+          git init -q .
+          git remote add origin https://github.com/Anro-Lab/AnroMark-win.git
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH" GIT_TERMINAL_PROMPT=0 \
+            git fetch -q --no-tags --depth 1 origin "$REF"
+          git checkout -q --detach FETCH_HEAD
+          echo "checked out $(git rev-parse HEAD)"
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
