@@ -1,0 +1,153 @@
+# Builds ONLY the Linux arm64 Python core of AnroMark, on a native ARM runner. Started by hand only.
+# Replaces the QEMU step "arm64-core" of the VM build (about 3 h there).
+#
+# Same rules as build-mac.yml, because this repository is PUBLIC:
+#   - compiler output goes to a file, never to the run log
+#   - when the build fails, that file is uploaded ENCRYPTED (same certificate as build-mac.yml;
+#     open it with AnroMark-win/.build-cache/ci-log-key.pem, see build-mac.yml)
+#   - artifacts are deleted after 1 day
+# Never add a push or pull_request trigger to this file.
+#
+# Secrets: WIN_REPO_TOKEN (read AnroMark-win) only. The core needs no build key, config.enc or .env.
+
+name: build-linux-arm64
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Commit, tag or branch of AnroMark-win to build'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-linux-arm64
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  core:
+    name: Linux arm64 core
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    env:
+      # ubuntu:26.04, the exact image the VM build uses (multi-arch index digest).
+      IMG: ubuntu@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+
+    steps:
+      # Not actions/checkout: its clean-up fails because `vps` is a submodule without .gitmodules,
+      # and it prints the subject line of the private commit. Here the token is never written to disk.
+      - name: Checkout AnroMark-win
+        id: src
+        env:
+          REF: ${{ inputs.ref }}
+          TOKEN: ${{ secrets.WIN_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          case "$REF" in ''|-*|*[!0-9A-Za-z._/-]*) echo "::error::bad ref"; exit 1 ;; esac
+          [ -n "$TOKEN" ] || { echo "::error::WIN_REPO_TOKEN is missing"; exit 1; }
+          AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$AUTH"
+          git init -q .
+          git remote add origin https://github.com/Anro-Lab/AnroMark-win.git
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH" GIT_TERMINAL_PROMPT=0 \
+            git fetch -q --no-tags --depth 1 origin "$REF"
+          git checkout -q --detach FETCH_HEAD
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "checked out $(git rev-parse HEAD)"
+
+      - name: Build Python core (Nuitka, in ubuntu:26.04)
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = aarch64 ] || { echo "::error::runner CPU is $(uname -m), expected aarch64"; exit 1; }
+          L="$RUNNER_TEMP/build.log"
+          # The same commands as step arm64-core of the VM build.
+          cat > "$RUNNER_TEMP/in-container.sh" <<'EOF'
+          set -e
+          apt-get update -qq
+          apt-get install -y -qq python3-venv python3-dev gcc patchelf ccache git curl >/dev/null
+          echo "libc6 $(dpkg-query -W -f='${Version}' libc6), gcc $(gcc -dumpfullversion), $(python3 -V)"
+          rc=0; bash scripts/build/build-core-linux.sh --jobs 4 || rc=$?
+          chown -R "$OWNER" /src/llm-management-msi
+          exit $rc
+          EOF
+          start=$SECONDS; rc=0
+          docker run --rm --platform linux/arm64 -v "$PWD":/src -w /src \
+            -v "$RUNNER_TEMP/in-container.sh":/in-container.sh:ro \
+            -e DEBIAN_FRONTEND=noninteractive -e OWNER="$(id -u):$(id -g)" \
+            "$IMG" bash /in-container.sh > "$L" 2>&1 || rc=$?
+          # Only these two version lines leave the log.
+          grep -E '^libc6 [0-9]|^\[core-linux\] Python: ' "$L" || true
+          [ "$rc" = 0 ] || { echo "::error::python core failed (exit $rc). Details are in the encrypted log artifact."; exit "$rc"; }
+          echo "ok: python core ($((SECONDS-start)) s)"
+
+      - name: Check and pack the core
+        run: |
+          set -euo pipefail
+          DIR=llm-management-msi/dist/anro-llm-core; B=$DIR/anro-llm-core
+          [ -x "$B" ] || { echo "::error::core binary missing"; exit 1; }
+          file -b "$B" | grep -q 'ARM aarch64' || { echo "::error::core is not aarch64"; exit 1; }
+          grep -aq 'src\.core\.gpu_fallback' "$B" || { echo "::error::core lacks gpu_fallback"; exit 1; }
+          N=$(find "$DIR" \( -name '.env' -o -name '.env.*' -o -name '.build-key.json' -o -name 'config.enc' \) | wc -l)
+          [ "$N" = 0 ] || { echo "::error::$N env, key or config file(s) inside the core"; exit 1; }
+          mkdir out
+          tar -C llm-management-msi/dist -cf out/anro-llm-core-linux-arm64.tar anro-llm-core
+          ( cd out && sha256sum anro-llm-core-linux-arm64.tar > anro-llm-core-linux-arm64.tar.sha256 )
+          ls -l out | awk 'NR>1{print $5, $9}'
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-arm64-core-${{ steps.src.outputs.sha }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Encrypt the build log
+        id: enc
+        if: failure()
+        run: |
+          set -euo pipefail
+          L="$RUNNER_TEMP/build.log"; [ -s "$L" ] || { echo "no build log"; exit 0; }
+          cat > "$RUNNER_TEMP/log-cert.pem" <<'EOF'
+          -----BEGIN CERTIFICATE-----
+          MIIEFTCCAn2gAwIBAgIUY7H9uUBq4yiv5aCSj55VU0GYDxswDQYJKoZIhvcNAQEL
+          BQAwGjEYMBYGA1UEAwwPYW5yb21hcmstY2ktbG9nMB4XDTI2MTIyNTIyMTUzM1oX
+          DTM2MTIyMjIyMTUzM1owGjEYMBYGA1UEAwwPYW5yb21hcmstY2ktbG9nMIIBojAN
+          BgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAvCGS8Jo+ztTQ9XaZWz2KbhbtdyH+
+          Ei90VWALcgQDIGxYDsRV42LatruxveieGjuEQ/Ny5af4OY61mXEA2OZqGAHwqQdk
+          17X3uNdRxMB1Hm74RU8igdUgJQX6uaZmzkI9DGeG8I9VNcuHukKjhAZX+Dp+6CW9
+          He2jt4DPNX3TJOxCOwATUmA11AoHkfYPZsT50gvH9ZMyEW+DfsyEr/Kxk/Vou3oH
+          a0OcfraqMC77IQeTlqt3hrCnjQrMovSPUZFVptwt3SdWphhocer+fjM2krn1ERNC
+          BBL/s3eDYMi4XPE33E5qaREq3w8ooi8/+BcQmHThP3UwjHLKw7FaudDS59jvdfzw
+          0Ayv8GaOJiIgugWGwc3CpGDXtu2WkIYb0TK5KEVFlqRpwvYMpNPPp3Dj0NtzCt9C
+          NC5+v75iALZZyEjBM6EsmKb2c0YwxJ7oZ5szUEhw7bTkzognsRW+V9bpvKplow0C
+          LQv/wztXlbe33xmTc36WhpHkWCMWMFAT7UihAgMBAAGjUzBRMB0GA1UdDgQWBBTz
+          iLJt1IC1AEuUGIqtr9h6J8/yfjAfBgNVHSMEGDAWgBTziLJt1IC1AEuUGIqtr9h6
+          J8/yfjAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBgQBn6k5nxtN/
+          qHka7fwaD7OjNY1FCzUt+07N4CwWJLI2RZYbf2uLHkOWtCJh6eEMnow1eKAYVKeZ
+          hZrDPfQdL7BWHR5MMYyXDmdYWZuxy2WoXj2+R3/pSQK8TyPMOyg5EUyFwM2xo3Q5
+          ymstlrZ1Bf5rDYu3IDHJmtkkVZ6HyOUsaP3fIw5ElKsmqbh/wx9ECT3yge3lfqaa
+          iu66UrbwIXcUe6lkV4W1Iz0elgGA17pph8cjJXl0h/sFxaFSe19/HUtZwLqsAmcc
+          i6herAqlxtWGzBnK6rvyrKRZ4XGJL54r09BfXIJiWA7oCxi2adUOJ55s7hqm0h+m
+          a9mO0IkXa1jNi+t8fcCKpwJstd1qxHBO6rTSDaTMfEdV+O+VquBHaj9Jm7Lx+kTl
+          ubgjEfn7iE13ftjFGZXWrlgqVzMGGhecM6WoEWCirwy/gdYNwS5W/20YHIWFArsd
+          54VD6a/7ezZVF4biOIPVqABn+odkrdY4rEMoZfURaSPXcrGuKz7fuaY=
+          -----END CERTIFICATE-----
+          EOF
+          openssl smime -encrypt -binary -aes256 -outform DER -in "$L" -out "$RUNNER_TEMP/build.log.enc" "$RUNNER_TEMP/log-cert.pem"
+          echo "ready=1" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the encrypted log
+        if: failure() && steps.enc.outputs.ready == '1'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-log-encrypted-linux-arm64
+          path: ${{ runner.temp }}/build.log.enc
+          retention-days: 1
